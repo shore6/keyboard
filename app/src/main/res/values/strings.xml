@@ -3,4 +3,5 @@
     <string name="app_name">S6 Keyboard</string>
     <string name="ime_name">S6 Keyboard</string>
     <string name="subtype_ja">日本語 / English</string>
+    <string name="user_dictionary">ユーザー辞書</string>
 </resources>

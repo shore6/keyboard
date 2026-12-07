@@ -57,6 +57,10 @@ android {
 val buildDictionary = tasks.register<BuildDictionaryTask>("buildDictionary") {
     // google/mozc の固定コミット
     mozcCommit.set("a4541df29db443b49f81cf54665873b68fde9efa")
+    // 英単語リスト: AOSP LatinIME (LineageOS のミラー) のブランチ
+    latinImeRef.set("lineage-21.0")
+    // 絵文字パレットの分類に使う Unicode emoji-test.txt の版
+    emojiVersion.set("16.0")
     cacheDir.set(rootProject.layout.projectDirectory.dir(".dict-cache"))
     outputDir.set(layout.buildDirectory.dir("generated/dictionary"))
 }

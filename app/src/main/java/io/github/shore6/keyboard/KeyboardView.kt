@@ -6,6 +6,7 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.view.HapticFeedbackConstants
@@ -25,10 +26,25 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         /** 状態によって変わるラベル (null ならキーのラベル) */
         fun dynamicLabel(key: Key): String?
         fun shiftState(): Int // 0: off, 1: on, 2: lock
+        /** オンになっているキー (テキスト編集の「選択」など) */
+        fun isActive(key: Key): Boolean = false
     }
 
     private val density = resources.displayMetrics.density
     private fun dp(v: Float) = v * density
+
+    var theme: Theme = Theme.DARK
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    /** フリックの十字ガイドを出すか (オフのときは押しているキーの中にフリック先の文字を出す) */
+    var flickGuide = false
+    var longPressMs = 400L
+    var flickThreshold = dp(22f)
+    var vibrate = true
+    var sound = false
 
     var layout: KeyboardLayout = Layouts.english
         set(value) {
@@ -40,6 +56,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     var keyboardHeight: Int = dp(250f).toInt()
         set(value) {
+            if (field == value) return
             field = value
             requestLayout()
         }
@@ -55,39 +72,25 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     private val presses = LinkedHashMap<Int, Press>()
     private val handler = Handler(Looper.getMainLooper())
-
-    // ---- 色 ----
-    private val colorBg = 0xFF111417.toInt()
-    private val colorKey = 0xFF263238.toInt()
-    private val colorKeyPressed = 0xFF3D4D55.toInt()
-    private val colorFunc = 0xFF1A2226.toInt()
-    private val colorText = 0xFFECEFF1.toInt()
-    private val colorHint = 0xFF90A4AE.toInt()
-    private val colorAccent = 0xFF82B1FF.toInt()
+    private val audio by lazy { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = colorText
-        textAlign = Paint.Align.CENTER
-    }
-    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = colorHint
-        textAlign = Paint.Align.CENTER
-    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
+    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER }
     private val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = colorText
         style = Paint.Style.STROKE
         strokeWidth = dp(1.8f)
         strokeJoin = Paint.Join.ROUND
         strokeCap = Paint.Cap.ROUND
     }
+    private val keyRect = RectF()
+    private val path = Path()
 
-    private val gap = dp(3f)
-    private val radius = dp(6f)
-    private val flickThreshold = dp(22f)
+    private val gapX = dp(3f)
+    private val radius = dp(4.5f)
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), keyboardHeight + dp(6f).toInt())
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), keyboardHeight + dp(8f).toInt())
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) = computeRects()
@@ -95,13 +98,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     private fun computeRects() {
         val w = width.toFloat()
         if (w <= 0f) return
-        val top = dp(3f)
+        val top = dp(5f)
         val rowH = keyboardHeight.toFloat() / layout.rows.size
         val list = ArrayList<KeyRect>()
         layout.rows.forEachIndexed { r, row ->
             val total = row.sumOf { it.weight.toDouble() }.toFloat()
-            val unit = (w - dp(4f)) / total
-            var x = dp(2f)
+            val unit = (w - dp(6f)) / total
+            var x = dp(3f)
             val y = top + r * rowH
             for (key in row) {
                 val kw = unit * key.weight
@@ -115,71 +118,143 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     // ---------------- 描画 ----------------
 
     override fun onDraw(canvas: Canvas) {
-        canvas.drawColor(colorBg)
-        val pressedKeys = presses.values.map { it.kr }
-        for (kr in rects) drawKey(canvas, kr, kr in pressedKeys)
-        presses.values.lastOrNull()?.let { if (it.kr.key.flick != null && it.kr.key.code == Code.KANA || it.kr.key.sub != null) drawFlickGuide(canvas, it) }
-    }
-
-    private fun drawKey(canvas: Canvas, kr: KeyRect, pressed: Boolean) {
-        val key = kr.key
-        if (key.style == KeyStyle.SPACER && key.code == Code.SPACER && key.weight < 1f) return
-        val r = RectF(kr.rect.left + gap, kr.rect.top + gap, kr.rect.right - gap, kr.rect.bottom - gap)
-        fill.color = when {
-            pressed -> colorKeyPressed
-            key.style == KeyStyle.NORMAL -> colorKey
-            else -> colorFunc
+        canvas.drawColor(theme.background)
+        // 段が多いレイアウト (英字) はキーの上下の隙間を広めに
+        val gapY = if (layout.rows.size >= 5) dp(5f) else dp(3.5f)
+        for (kr in rects) {
+            val press = presses.values.lastOrNull { it.kr === kr }
+            drawKey(canvas, kr, press, gapY)
         }
-        canvas.drawRoundRect(r, radius, radius, fill)
-
-        val cx = r.centerX()
-        val cy = r.centerY()
-        when (key.code) {
-            Code.BACKSPACE -> { drawBackspace(canvas, cx, cy, min(r.width(), r.height())); return }
-            Code.SHIFT -> { drawShift(canvas, cx, cy, min(r.width(), r.height()), listener.shiftState()); return }
-            Code.GLOBE -> { drawGlobe(canvas, cx, cy, min(r.width(), r.height())); return }
-            else -> {}
-        }
-
-        var label = listener.dynamicLabel(key) ?: key.label
-        if (key.code == Code.TEXT && listener.shiftState() > 0 && label.length == 1 && label[0].isLowerCase()) {
-            label = label.uppercase()
-        }
-        textPaint.color = if (key.style == KeyStyle.ENTER) colorAccent else colorText
-
-        val base = min(r.height(), r.width())
-        var size = when {
-            label.length <= 1 -> base * 0.46f
-            label.length == 2 -> base * 0.36f
-            else -> base * 0.30f
-        }.coerceAtMost(dp(26f))
-        textPaint.textSize = size
-        val maxW = r.width() * 0.86f
-        while (textPaint.measureText(label) > maxW && size > dp(8f)) {
-            size *= 0.9f
-            textPaint.textSize = size
-        }
-
-        if (key.sub != null) {
-            // 数字キー: 上に大きく数字、下に小さくフリック文字
-            drawText(canvas, label, cx, r.top + r.height() * 0.42f, textPaint)
-            hintPaint.textSize = min(base * 0.2f, dp(13f))
-            drawText(canvas, key.sub, cx, r.top + r.height() * 0.76f, hintPaint)
-        } else {
-            drawText(canvas, label, cx, cy, textPaint)
-            key.hint?.let {
-                hintPaint.textSize = min(base * 0.24f, dp(12f))
-                drawText(canvas, it, r.right - r.width() * 0.16f, r.top + r.height() * 0.2f, hintPaint)
+        if (flickGuide) {
+            presses.values.lastOrNull()?.let {
+                val k = it.kr.key
+                if (k.flick != null && (k.code == Code.KANA || k.sub != null)) drawFlickGuide(canvas, it, gapY)
             }
         }
     }
 
-    private fun drawText(canvas: Canvas, s: String, cx: Float, cy: Float, p: Paint) {
-        val fm = p.fontMetrics
-        canvas.drawText(s, cx, cy - (fm.ascent + fm.descent) / 2f, p)
+    private fun drawKey(canvas: Canvas, kr: KeyRect, press: Press?, gapY: Float) {
+        val key = kr.key
+        if (key.code == Code.SPACER && key.weight < 1f) return
+        val r = keyRect
+        r.set(kr.rect.left + gapX, kr.rect.top + gapY, kr.rect.right - gapX, kr.rect.bottom - gapY)
+        val normal = key.style == KeyStyle.NORMAL
+        fill.color = when {
+            press != null -> if (normal) theme.keyPressed else theme.funcPressed
+            normal -> theme.key
+            else -> theme.func
+        }
+        canvas.drawRoundRect(r, radius, radius, fill)
+        if (key.code == Code.SPACER) return
+
+        val w = r.width()
+        val h = r.height()
+        val cx = r.centerX()
+        val cy = r.centerY()
+        val active = listener.isActive(key)
+        val fg = if (active) theme.accent else theme.text
+        iconPaint.color = fg
+        iconPaint.strokeWidth = dp(1.8f)
+
+        val iconSize = min(h * 0.62f, w * 0.62f)
+        when (key.code) {
+            Code.BACKSPACE -> return drawBackspace(canvas, cx, cy, min(h * 0.95f, w * 0.85f))
+            Code.SHIFT -> return drawShift(canvas, cx, cy, min(h, w), listener.shiftState())
+            Code.GLOBE -> return drawGlobe(canvas, cx, cy, min(h, w * 1.3f))
+            Code.UNDO -> return Icons.draw(canvas, Icons.UNDO, cx, cy, iconSize, fg)
+            Code.LEFT -> return Icons.draw(canvas, Icons.LEFT, cx, cy, iconSize, fg)
+            Code.RIGHT -> return Icons.draw(canvas, Icons.RIGHT, cx, cy, iconSize, fg)
+            Code.EDIT -> {
+                val icon = when (key.text) {
+                    "left" -> Icons.LEFT
+                    "right" -> Icons.RIGHT
+                    "up" -> Icons.UP
+                    "down" -> Icons.DOWN
+                    else -> -1
+                }
+                if (icon >= 0) return Icons.draw(canvas, icon, cx, cy, min(h * 0.6f, w * 0.5f), fg)
+            }
+            else -> {}
+        }
+
+        // フリック中はキーの中にフリック先の文字を出す
+        val flickChar = if (press != null && press.dir != Dir.CENTER && !flickGuide) key.flick?.getOrNull(press.dir) else null
+        var label = flickChar ?: listener.dynamicLabel(key) ?: key.label
+        if (key.code == Code.TEXT && flickChar == null && listener.shiftState() > 0 && label.length == 1 && label[0].isLowerCase()) {
+            label = label.uppercase()
+        }
+        textPaint.color = when {
+            flickChar != null -> theme.accent
+            key.style == KeyStyle.ENTER -> theme.accent
+            else -> fg
+        }
+
+        if (key.icon >= 0) {
+            // ツール: アイコンと名前
+            val s = min(h * 0.42f, w * 0.4f)
+            Icons.draw(canvas, key.icon, cx, r.top + h * 0.4f, s, fg)
+            fit(label, min(h * 0.17f, dp(13f)), w * 0.9f)
+            drawText(canvas, label, cx, r.top + h * 0.78f, textPaint)
+            return
+        }
+
+        if (key.code == Code.SPACE && key.style != KeyStyle.NORMAL) {
+            // 日本語のスペース: 小さいラベルと ␣ の形
+            fit(label, min(h * 0.2f, dp(12f)), w * 0.86f)
+            drawText(canvas, label, cx, r.top + h * 0.38f, textPaint)
+            val bw = w * 0.29f
+            val y0 = r.top + h * 0.6f
+            val y1 = r.top + h * 0.68f
+            path.reset()
+            path.moveTo(cx - bw, y0)
+            path.lineTo(cx - bw, y1)
+            path.lineTo(cx + bw, y1)
+            path.lineTo(cx + bw, y0)
+            iconPaint.strokeWidth = dp(1.5f)
+            canvas.drawPath(path, iconPaint)
+            return
+        }
+
+        if (key.sub != null && flickChar == null) {
+            // 数字キー: 上に大きく数字、下に小さくフリック文字
+            fit(label, min(h * 0.4f, dp(24f)), w * 0.86f)
+            drawText(canvas, label, cx, r.top + h * 0.4f, textPaint)
+            hintPaint.color = theme.hint
+            hintPaint.textSize = min(h * 0.26f, dp(14f))
+            drawText(canvas, key.sub, cx, r.top + h * 0.74f, hintPaint)
+            return
+        }
+
+        val size = when {
+            flickChar != null -> min(h * 0.46f, w * 0.7f)
+            key.code == Code.TEXT && label.length == 1 -> min(h * 0.56f, w * 0.72f).coerceAtMost(dp(26f))
+            key.code == Code.KANA || key.code == Code.DAKUTEN -> min(h * 0.42f, dp(24f))
+            key.style == KeyStyle.ENTER -> min(h * 0.42f, dp(22f))
+            key.code == Code.SPACE -> min(h * 0.3f, dp(15f))
+            else -> min(h * 0.36f, dp(20f))
+        }
+        fit(label, size, w * if (key.style == KeyStyle.ENTER) 0.8f else 0.86f)
+        drawText(canvas, label, cx, cy, textPaint)
+        if (flickChar == null) key.hint?.let {
+            hintPaint.color = theme.hint
+            hintPaint.textSize = if (key.code == Code.KANA) min(h * 0.26f, dp(13f)) else minOf(h * 0.24f, w * 0.36f, dp(11f))
+            drawText(canvas, it, r.right - w * 0.15f, r.top + h * 0.2f, hintPaint)
+        }
     }
 
-    private fun drawFlickGuide(canvas: Canvas, press: Press) {
+    /** 文字の大きさを決め、幅に収まらなければ縮める */
+    private fun fit(label: String, size: Float, maxW: Float) {
+        var s = size
+        textPaint.textSize = s
+        while (textPaint.measureText(label) > maxW && s > dp(8f)) {
+            s *= 0.9f
+            textPaint.textSize = s
+        }
+    }
+
+    private fun drawText(canvas: Canvas, s: String, cx: Float, cy: Float, p: Paint) = Icons.centered(canvas, s, cx, cy, p)
+
+    private fun drawFlickGuide(canvas: Canvas, press: Press, gapY: Float) {
         val key = press.kr.key
         val flick = key.flick ?: return
         val r = press.kr.rect
@@ -195,10 +270,10 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         for (d in 0..4) {
             val s = flick.getOrNull(d) ?: continue
             val c = cells[d]
-            val cr = RectF(c.left + gap, c.top + gap, c.right - gap, c.bottom - gap)
-            fill.color = if (d == press.dir) colorAccent else 0xFF455A64.toInt()
+            val cr = RectF(c.left + gapX, c.top + gapY, c.right - gapX, c.bottom - gapY)
+            fill.color = if (d == press.dir) theme.accent else theme.keyPressed
             canvas.drawRoundRect(cr, radius, radius, fill)
-            textPaint.color = if (d == press.dir) 0xFF0D1B2A.toInt() else colorText
+            textPaint.color = if (d == press.dir) theme.background else theme.text
             textPaint.textSize = min(cr.height(), cr.width()) * 0.45f
             drawText(canvas, s, cr.centerX(), cr.centerY(), textPaint)
         }
@@ -206,45 +281,41 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
 
     private fun drawBackspace(canvas: Canvas, cx: Float, cy: Float, size: Float) {
         val s = size * 0.2f
-        val p = Path().apply {
-            moveTo(cx - s * 1.6f, cy)
-            lineTo(cx - s * 0.8f, cy - s)
-            lineTo(cx + s * 1.4f, cy - s)
-            lineTo(cx + s * 1.4f, cy + s)
-            lineTo(cx - s * 0.8f, cy + s)
-            close()
-        }
-        iconPaint.color = colorText
-        canvas.drawPath(p, iconPaint)
-        val x0 = cx + s * 0.3f
-        canvas.drawLine(x0 - s * 0.45f, cy - s * 0.45f, x0 + s * 0.45f, cy + s * 0.45f, iconPaint)
-        canvas.drawLine(x0 - s * 0.45f, cy + s * 0.45f, x0 + s * 0.45f, cy - s * 0.45f, iconPaint)
+        path.reset()
+        path.moveTo(cx - s * 1.5f, cy)
+        path.lineTo(cx - s * 0.75f, cy - s)
+        path.lineTo(cx + s * 1.35f, cy - s)
+        path.lineTo(cx + s * 1.35f, cy + s)
+        path.lineTo(cx - s * 0.75f, cy + s)
+        path.close()
+        canvas.drawPath(path, iconPaint)
+        val x0 = cx + s * 0.32f
+        canvas.drawLine(x0 - s * 0.42f, cy - s * 0.42f, x0 + s * 0.42f, cy + s * 0.42f, iconPaint)
+        canvas.drawLine(x0 - s * 0.42f, cy + s * 0.42f, x0 + s * 0.42f, cy - s * 0.42f, iconPaint)
     }
 
     private fun drawShift(canvas: Canvas, cx: Float, cy: Float, size: Float, state: Int) {
         val s = size * 0.22f
-        val p = Path().apply {
-            moveTo(cx, cy - s * 1.2f)
-            lineTo(cx + s * 1.1f, cy)
-            lineTo(cx + s * 0.5f, cy)
-            lineTo(cx + s * 0.5f, cy + s * 0.9f)
-            lineTo(cx - s * 0.5f, cy + s * 0.9f)
-            lineTo(cx - s * 0.5f, cy)
-            lineTo(cx - s * 1.1f, cy)
-            close()
-        }
-        iconPaint.color = if (state > 0) colorAccent else colorText
+        path.reset()
+        path.moveTo(cx, cy - s * 1.2f)
+        path.lineTo(cx + s * 1.1f, cy)
+        path.lineTo(cx + s * 0.5f, cy)
+        path.lineTo(cx + s * 0.5f, cy + s * 0.9f)
+        path.lineTo(cx - s * 0.5f, cy + s * 0.9f)
+        path.lineTo(cx - s * 0.5f, cy)
+        path.lineTo(cx - s * 1.1f, cy)
+        path.close()
         if (state > 0) {
-            fill.color = colorAccent
-            canvas.drawPath(p, fill)
+            iconPaint.color = theme.accent
+            fill.color = theme.accent
+            canvas.drawPath(path, fill)
         }
-        canvas.drawPath(p, iconPaint)
-        if (state == 2) canvas.drawLine(cx - s * 0.5f, cy + s * 1.3f, cx + s * 0.5f, cy + s * 1.3f, iconPaint)
+        canvas.drawPath(path, iconPaint)
+        if (state == 2) canvas.drawLine(cx - s * 0.5f, cy + s * 1.35f, cx + s * 0.5f, cy + s * 1.35f, iconPaint)
     }
 
     private fun drawGlobe(canvas: Canvas, cx: Float, cy: Float, size: Float) {
-        val rad = size * 0.22f
-        iconPaint.color = colorText
+        val rad = size * 0.21f
         canvas.drawCircle(cx, cy, rad, iconPaint)
         canvas.drawOval(RectF(cx - rad * 0.45f, cy - rad, cx + rad * 0.45f, cy + rad), iconPaint)
         canvas.drawLine(cx - rad, cy, cx + rad, cy, iconPaint)
@@ -265,6 +336,19 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         }
     }
 
+    private fun feedback(key: Key) {
+        if (vibrate) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+        if (sound) {
+            val fx = when (key.code) {
+                Code.BACKSPACE -> AudioManager.FX_KEYPRESS_DELETE
+                Code.ENTER -> AudioManager.FX_KEYPRESS_RETURN
+                Code.SPACE -> AudioManager.FX_KEYPRESS_SPACEBAR
+                else -> AudioManager.FX_KEYPRESS_STANDARD
+            }
+            audio.playSoundEffect(fx, -1f)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         when (e.actionMasked) {
@@ -276,7 +360,7 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                 if (kr.key.code == Code.SPACER) return true
                 val press = Press(kr, e.getX(i), e.getY(i))
                 presses[e.getPointerId(i)] = press
-                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                feedback(kr.key)
                 if (kr.key.repeatable) {
                     listener.onKey(kr.key, Dir.CENTER)
                     press.consumed = true
@@ -286,12 +370,12 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
                         if (presses.containsValue(press) && !press.moved && !press.consumed) {
                             if (listener.onLongPress(kr.key)) {
                                 press.consumed = true
-                                performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                if (vibrate) performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                 presses.values.remove(press)
                                 invalidate()
                             }
                         }
-                    }, LONG_PRESS)
+                    }, longPressMs)
                 }
                 invalidate()
             }
@@ -334,6 +418,13 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
         invalidate()
     }
 
+    /** レイアウトの切り替えなどで、押しているキーを捨てる */
+    fun cancelPresses() {
+        presses.clear()
+        handler.removeCallbacksAndMessages(null)
+        invalidate()
+    }
+
     private fun scheduleRepeat(press: Press, delay: Long) {
         handler.postDelayed({
             if (presses.containsValue(press)) {
@@ -344,7 +435,6 @@ class KeyboardView(context: Context, private val listener: Listener) : View(cont
     }
 
     companion object {
-        private const val LONG_PRESS = 400L
         private const val REPEAT_START = 400L
         private const val REPEAT_INTERVAL = 50L
     }

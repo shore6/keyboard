@@ -31,4 +31,54 @@ object Kana {
         for (c in s) sb.append(if (c in 'ぁ'..'ゖ') c + 0x60 else c)
         return sb.toString()
     }
+
+    fun toHiragana(s: CharSequence): String {
+        val sb = StringBuilder(s.length)
+        for (c in s) sb.append(if (c in 'ァ'..'ヶ') c - 0x60 else c)
+        return sb.toString()
+    }
+
+    // 全角カタカナ → 半角カタカナ (U+FF61..FF9D と同じ並び)
+    private const val FULL_KANA = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン"
+    private val halfKana: Map<Char, String> = HashMap<Char, String>().apply {
+        FULL_KANA.forEachIndexed { i, c -> put(c, (0xFF61 + i).toChar().toString()) }
+        for (c in "ガギグゲゴザジズゼゾダヂヅデドバビブベボ") put(c, get(c - 1) + "ﾞ")
+        for (c in "パピプペポ") put(c, get(c - 2) + "ﾟ")
+        put('ヴ', "ｳﾞ")
+        put('゛', "ﾞ")
+        put('゜', "ﾟ")
+    }
+
+    /** ひらがな・カタカナを半角カタカナに (変換できない文字はそのまま) */
+    fun toHalfKatakana(s: CharSequence): String {
+        val sb = StringBuilder(s.length + 4)
+        for (c in toKatakana(s)) sb.append(halfKana[c] ?: c.toString())
+        return sb.toString()
+    }
+
+    /** 半角英数記号を全角に */
+    fun toFullWidth(s: CharSequence): String {
+        val sb = StringBuilder(s.length)
+        for (c in s) sb.append(toFullWidth(c))
+        return sb.toString()
+    }
+
+    fun toFullWidth(c: Char): Char = when (c) {
+        in '!'..'~' -> c + 0xFEE0
+        ' ' -> '　'
+        else -> c
+    }
+
+    /** 全角英数記号を半角に */
+    fun toHalfWidth(s: CharSequence): String {
+        val sb = StringBuilder(s.length)
+        for (c in s) sb.append(
+            when (c) {
+                in '！'..'～' -> c - 0xFEE0
+                '　' -> ' '
+                else -> c
+            }
+        )
+        return sb.toString()
+    }
 }
